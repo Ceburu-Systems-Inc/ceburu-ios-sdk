@@ -4,7 +4,7 @@ All notable changes to the Ceburu RUM SDK for iOS (`ceburu-ios-sdk`, Swift packa
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 The wire contract (attribute names) is part of the public API.
 
-## [Unreleased]
+## [4.0.1] - 2026-12-01
 
 ### Fixed
 - Nested dictionaries in log, span and event attributes (including ones parsed by `JSONSerialization`) are no

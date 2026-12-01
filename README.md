@@ -25,14 +25,14 @@ distribute the replacement through an app update or your own configuration servi
 
 ## 2. Install
 
-**Current release: 4.0.0.** Available once its Git tag is published.
+**Current release: 4.0.1.** Available once its Git tag is published.
 Device delivery and overhead validation remain open; this is not a production-certified release.
 
 Xcode: **File → Add Package Dependencies…** → `https://github.com/Ceburu-Systems-Inc/ceburu-ios-sdk`,
-**Exact Version** `4.0.0`, product `CeburuAnalyticsSDK`. Or in `Package.swift`:
+**Exact Version** `4.0.1`, product `CeburuAnalyticsSDK`. Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/Ceburu-Systems-Inc/ceburu-ios-sdk.git", exact: "4.0.0")
+.package(url: "https://github.com/Ceburu-Systems-Inc/ceburu-ios-sdk.git", exact: "4.0.1")
 // target dependency:
 .product(name: "CeburuAnalyticsSDK", package: "ceburu-ios-sdk")
 ```
