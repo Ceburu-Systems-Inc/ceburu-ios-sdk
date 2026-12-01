@@ -50,27 +50,65 @@ enum Security {
 
     static let maxAttributes = 64
 
-    /// Flat scalars only (nested values cannot be redacted field by field and are dropped), at most
-    /// ``maxAttributes`` keys, bounded strings. Runs before anything crosses an actor or is queued.
+    /// Nested objects deeper than this are dropped; `a.b.c.d.e` is the longest flattened key path.
+    static let maxDepth = 5
+
+    /// At most ``maxAttributes`` scalars, bounded keys and strings. Nested dictionaries (including ones
+    /// parsed by `JSONSerialization`) are flattened into dotted keys, so `["labels": ["index": "1"]]` is sent
+    /// as `labels.index = "1"`, the OpenTelemetry convention for structured attributes. Arrays of scalars
+    /// become one text value such as `["a","b"]`. Other values are dropped. Runs before anything crosses
+    /// an actor or is queued; redaction runs later on the flattened keys.
     static func bound(_ input: [String: Any]) -> [String: String] {
         var out: [String: String] = [:]
-        var inspected = 0
-        for (key, value) in input {  // no sort: caller-thread work stays bounded by the retained count
+        var inspected = 0  // no sort: caller-thread work stays bounded by the retained and inspected counts
+        flatten(input, prefix: "", depth: 1, into: &out, inspected: &inspected)
+        return out
+    }
+
+    private static func flatten(_ input: [String: Any], prefix: String, depth: Int,
+                                into out: inout [String: String], inspected: inout Int) {
+        for (k, value) in input {
             inspected += 1
-            if out.count >= maxAttributes || inspected > 4 * maxAttributes { break }
-            let text: String
-            switch value {
-            case let v as String: text = v
-            case let v as Bool:   text = v ? "true" : "false"
-            case let v as Int:    text = String(v)
-            case let v as Int64:  text = String(v)
-            case let v as Double: text = String(v)
-            case let v as Float:  text = String(v)
-            default: continue
+            if out.count >= maxAttributes || inspected > 4 * maxAttributes { return }
+            let key = prefix + k
+            if let nested = value as? [String: Any] {
+                if depth < maxDepth { flatten(nested, prefix: key + ".", depth: depth + 1, into: &out, inspected: &inspected) }
+                continue
             }
+            let text: String
+            if let s = scalarText(value) { text = s }
+            else if let list = value as? [Any], let s = listText(list) { text = s }
+            else { continue }
             out[String(key.prefix(128))] = String(text.prefix(key == "exception.stacktrace" ? 16_000 : 4_096))
         }
-        return out
+    }
+
+    /// Strings, numbers and booleans as text. NSNumber is checked for a real boolean so a JSON `1` stays `1`.
+    private static func scalarText(_ value: Any) -> String? {
+        switch value {
+        case let v as String: return v
+        case let v as Character: return String(v)
+        case let v as NSNumber:
+            if CFGetTypeID(v) == CFBooleanGetTypeID() { return v.boolValue ? "true" : "false" }
+            let type = String(cString: v.objCType)
+            return type == "d" || type == "f" ? String(v.doubleValue) : v.stringValue
+        default: return nil
+        }
+    }
+
+    /// An array of scalars as compact JSON text; nil when it holds anything else (nested objects or arrays).
+    private static func listText(_ items: [Any]) -> String? {
+        var parts: [String] = []
+        for item in items.prefix(maxAttributes) {
+            if let s = item as? String {
+                parts.append("\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"")
+            } else if let s = scalarText(item) {
+                parts.append(s)
+            } else {
+                return nil
+            }
+        }
+        return String(("[" + parts.joined(separator: ",") + "]").prefix(4_096))
     }
 
     /// Replaces emails, bearer tokens, JWTs, card-like numbers and `key=value` secrets with `[REDACTED]`.

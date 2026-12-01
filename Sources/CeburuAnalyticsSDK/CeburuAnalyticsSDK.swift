@@ -1270,7 +1270,7 @@ public actor CeburuAnalyticsSDK {
     }
 
     // Static so it can be called from nonisolated error()/fatal() before the actor hop:
-    // flat scalars only, bounded (nested values are dropped).
+    // scalars only, bounded (nested dictionaries are flattened to dotted keys).
     private static func stringify(_ attrs: [String: Any]) -> [String: String] {
         Security.bound(attrs)
     }

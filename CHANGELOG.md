@@ -6,6 +6,12 @@ The wire contract (attribute names) is part of the public API.
 
 ## [Unreleased]
 
+### Fixed
+- Nested dictionaries in log, span and event attributes (including ones parsed by `JSONSerialization`) are no
+  longer dropped. They are flattened into dotted keys (`["labels": ["index": "1"]]` is sent as `labels.index = "1"`), up to
+  5 levels deep and within the 64-attribute limit. Arrays of plain values are sent as one text value such as `["a","b"]`.
+  A JSON number `1` is now sent as `1`, not `true`.
+
 ## [4.0.0] - 2026-11-16
 
 ### Fixed
