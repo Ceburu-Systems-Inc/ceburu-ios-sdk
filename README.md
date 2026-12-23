@@ -25,14 +25,14 @@ distribute the replacement through an app update or your own configuration servi
 
 ## 2. Install
 
-**Current release: 4.0.1.** Available once its Git tag is published.
+**Current release: 4.1.0.** Available once its Git tag is published.
 Device delivery and overhead validation remain open; this is not a production-certified release.
 
 Xcode: **File → Add Package Dependencies…** → `https://github.com/Ceburu-Systems-Inc/ceburu-ios-sdk`,
-**Exact Version** `4.0.1`, product `CeburuAnalyticsSDK`. Or in `Package.swift`:
+**Exact Version** `4.1.0`, product `CeburuAnalyticsSDK`. Or in `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/Ceburu-Systems-Inc/ceburu-ios-sdk.git", exact: "4.0.1")
+.package(url: "https://github.com/Ceburu-Systems-Inc/ceburu-ios-sdk.git", exact: "4.1.0")
 // target dependency:
 .product(name: "CeburuAnalyticsSDK", package: "ceburu-ios-sdk")
 ```
@@ -118,6 +118,14 @@ try await rum.withSpan("checkout.submit", attrs: ["screen": "cart"]) {
 
 await rum.incrementCounter(name: "checkout.completed")
 await rum.recordHistogram(name: "checkout.duration", value: ms, unit: "ms")
+
+// A structured (ECS-style) log: the fields are stored nested and typed at the root of the log document.
+await rum.log([
+    "message": "Catalog showed cached results",
+    "log": ["level": "warn", "logger": "Catalog"],
+    "event": ["action": "catalog.load.finished", "duration": 3_120_000_000],
+    "shop": ["ui_state": "ready", "item_count": 39],
+])
 ```
 
 Metrics calls are optional and do not export while `exportMetrics` is `false`; keep this default until the
@@ -126,6 +134,7 @@ mobile metrics consumer is available. Trace linking also needs an instrumented b
 | API | Notes |
 | --- | --- |
 | `trace/debug/info/warn(_:attributes:)`, `error/fatal(_:error:attributes:)` | Logs; errors carry `exception.*` and breadcrumbs. |
+| `log(_:)` | A structured log stored as sent, nested and typed (see below). |
 | `breadcrumb(category:message:)` | Last 50, attached to the next error, fatal or crash. |
 | `withSpan(_:attrs:kind:_:)` / `startSpan(name:attrs:kind:)` | Prefer `withSpan`; it is task-local and concurrency-safe. |
 | `incrementCounter`, `incrementUpDownCounter`, `recordHistogram`, `observeCounter`, `observeGauge` | Keep attribute values few and fixed — no user, session or URL values. |
@@ -135,6 +144,16 @@ mobile metrics consumer is available. Trace linking also needs an instrumented b
 
 Uncaught `NSException` records are encrypted. Fatal signals use a minimal binary record in the app's private
 storage, not the encrypted log format. Both are imported on the next launch as `rum.crash` events.
+
+`log(_:)` keeps the app's own fields, such as ECS `service.*`, `event.*`, `error.*`, `labels.*` and your own
+namespaces, at the root of the stored log, so they can be searched by their dotted names (`shop.item_count > 10`).
+- `message` is the log line, and `log.level` sets the severity (INFO by default).
+- A valid `trace.id` and `span.id` link the log to that trace; otherwise it is linked to the active span.
+- Fields the SDK owns (`@timestamp`, `session`, `user`, `device`, `trace`, `span` and the like) are ignored; the log
+  time is when `log` is called.
+- Up to 4 levels and 128 values are kept, arrays of up to 16 plain values. Values are redacted like attributes.
+- Keep one type per field across your logs: a field sent as a number in one log and an object in another is stored
+  under `attributes` for that log instead.
 
 </details>
 

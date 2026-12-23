@@ -4,6 +4,20 @@ All notable changes to the Ceburu RUM SDK for iOS (`ceburu-ios-sdk`, Swift packa
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 The wire contract (attribute names) is part of the public API.
 
+## [4.1.0] - 2026-12-23
+
+### Added
+- `log(_:)`: a structured log whose fields (ECS `service.*`, `event.*`, `error.*`, `labels.*` and the app's own
+  namespaces) are stored nested and typed at the root of the log document, searchable by their dotted names. The
+  dictionary is sent as the OTLP log body with `rum.log.format = document`. It is bounded to 4 levels, 128 values and
+  arrays of 16 plain values, and redacted at every level. `log.level` sets the severity, and a valid
+  `trace.id`/`span.id` links the log to that trace. Document logs survive the offline queue. Existing log calls are
+  unchanged.
+
+### Fixed
+- A queued log could be sent twice when the background flush and `flush()` overlapped. Queue flushes now run one at
+  a time.
+
 ## [4.0.1] - 2026-12-01
 
 ### Fixed
