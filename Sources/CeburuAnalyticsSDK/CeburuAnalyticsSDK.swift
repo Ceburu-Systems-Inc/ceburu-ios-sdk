@@ -297,6 +297,7 @@ public actor CeburuAnalyticsSDK {
     // I8: stored handle so shutdown() can cancel the loop immediately rather than
     // waiting for the current sleep to expire and risking a duplicate loop on re-init.
     private var flushTask: Task<Void, Never>? = nil
+    private var persistedFlush: Task<FlushResult, Never>? = nil
 
     nonisolated(unsafe) private static var _crashStorage:    EncryptedStore?
     nonisolated(unsafe) private static var _crashSessionId:  String = ""
@@ -812,6 +813,61 @@ public actor CeburuAnalyticsSDK {
         await emit(.info, message, attributes)
     }
 
+    /// Logs a structured document, such as an ECS log: its fields are stored at the root of the log record, nested and
+    /// typed as given, instead of under `attributes`.
+    ///
+    /// `message` is the log text and `log.level` its severity (`info` when absent); `trace.id` and `span.id` link it
+    /// to a trace, the active span otherwise. Session, device and app context are added as for every log, and the
+    /// record's time is when it is logged. Up to 128 values, four levels deep; PII keys and values are redacted.
+    ///
+    /// ```swift
+    /// await CeburuAnalyticsSDK.shared.log([
+    ///     "message": "Catalog displayed cached results",
+    ///     "log": ["level": "info", "logger": "Catalog"],
+    ///     "event": ["action": "catalog.load.finished", "duration": 3_120_000_000],
+    ///     "shop": ["ui_state": "ready", "item_count": 39]
+    /// ])
+    /// ```
+    public func log(_ document: [String: Any]) async {
+        let bounded = Security.boundDocument(document)
+        var message = ""
+        if case .string(let text)? = Self.field(bounded, "message") { message = text }
+        var level = ""
+        if case .string(let text)? = Self.field(bounded, "log.level") { level = text.lowercased() }
+        let severity: Severity = switch level {
+        case "trace": .trace
+        case "debug": .debug
+        case "warn", "warning": .warn
+        case "error": .error
+        case "fatal", "critical", "alert", "emergency": .fatal
+        default: .info
+        }
+        var link: SpanContext?
+        if case .string(let traceId)? = Self.field(bounded, "trace.id"), case .string(let spanId)? = Self.field(bounded, "span.id"),
+           Self.isHex(traceId, 32), Self.isHex(spanId, 16) {
+            link = SpanContext(traceId: traceId, spanId: spanId)
+        }
+        await emit(severity, message, [Self.documentFormat: "document"], document: bounded, link: link)
+    }
+
+    /// Marks a ``log(_:)`` record: the processor stores its map body at the document root.
+    static let documentFormat = "rum.log.format"
+
+    /// A dotted path in a document, whether written `["log.level": …]` or `["log": ["level": …]]`.
+    static func field(_ document: [String: DocumentValue], _ path: String) -> DocumentValue? {
+        if let value = document[path] { return value }
+        var node = DocumentValue.object(document)
+        for key in path.split(separator: ".") {
+            guard case .object(let tree) = node, let next = tree[String(key)] else { return nil }
+            node = next
+        }
+        return node
+    }
+
+    private static func isHex(_ id: String, _ length: Int) -> Bool {
+        id.count == length && id.allSatisfy { $0.isHexDigit && !$0.isUppercase } && id.contains { $0 != "0" }
+    }
+
     /// Emits a `WARN` severity log event.
     ///
     /// Use for recoverable anomalies where the app continued but something was unexpected
@@ -1125,7 +1181,8 @@ public actor CeburuAnalyticsSDK {
 
     // ── Private helpers ────────────────────────────────────────────────────────
 
-    private func emit(_ severity: Severity, _ message: String, _ attributes: [String: Any]) async {
+    private func emit(_ severity: Severity, _ message: String, _ attributes: [String: Any],
+                      document: [String: DocumentValue]? = nil, link: SpanContext? = nil) async {
         guard running, consent, let config, let storage else { return }
         if severity.rawValue < config.minSeverity.rawValue { return }
         let generation = gate.generation
@@ -1146,8 +1203,8 @@ public actor CeburuAnalyticsSDK {
         // provider. The global provider is not safe under Swift concurrency: a concurrent
         // startSpan() on another Task overwrites the global before this emit() reads it,
         // attaching the wrong trace_id/span_id. TaskLocal is task-scoped and race-free.
-        let traceId = Self._spanContext?.traceId
-        let spanId  = Self._spanContext?.spanId
+        let traceId = (link ?? Self._spanContext)?.traceId
+        let spanId  = (link ?? Self._spanContext)?.spanId
 
         let event = Event(
             eventId:         UUID().uuidString,
@@ -1158,7 +1215,8 @@ public actor CeburuAnalyticsSDK {
             sessionId:       session,
             attributes:      attrs,
             traceId:         traceId,
-            spanId:          spanId
+            spanId:          spanId,
+            document:        document.map(Security.redactDocument)
         )
 
         try? await storage.enqueue(event, generation: generation)
@@ -1176,7 +1234,21 @@ public actor CeburuAnalyticsSDK {
         }
     }
 
+    /// One flush of the queue at a time. The flush loop and `flush()` can overlap (actor reentrancy at each `await`), and
+    /// two flushes would read and send the same queued files; a caller waits for the one in flight, then sends what is left.
     private func flushPersisted() async -> FlushResult {
+        while let running = persistedFlush { _ = await running.value }
+        // Cleared by the task itself: a waiter resuming on a finished task never yields, so a caller's defer could not run.
+        let flush = Task { () -> FlushResult in
+            let result = await self.sendPersisted()
+            self.persistedFlush = nil
+            return result
+        }
+        persistedFlush = flush
+        return await flush.value
+    }
+
+    private func sendPersisted() async -> FlushResult {
         guard consent, let authAttempt = authorization.attempt, let storage, let bridge else { return .empty }
         let generation = gate.generation
         do {
@@ -1316,6 +1388,8 @@ public actor CeburuAnalyticsSDK {
         // Optional so old on-disk events (without these keys) decode cleanly.
         let traceId:         String?
         let spanId:          String?
+        /// A document log's own fields (``log(_:)``), sent as the record's map body; absent on older queued events.
+        var document:        [String: DocumentValue]? = nil
     }
 
     struct Breadcrumb: Sendable {

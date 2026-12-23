@@ -3,6 +3,47 @@ import CryptoKit
 import Security
 import Darwin
 
+// MARK: - Document values
+
+/// A value of a document log (``CeburuAnalyticsSDK/log(_:)``): what JSON and an OTLP map body can carry.
+enum DocumentValue: Codable, Sendable, Equatable {
+    case string(String), int(Int64), double(Double), bool(Bool), list([DocumentValue]), object([String: DocumentValue])
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(Int64.self) { self = .int(v) }
+        else if let v = try? c.decode(Double.self) { self = .double(v) }
+        else if let v = try? c.decode(String.self) { self = .string(v) }
+        else if let v = try? c.decode([DocumentValue].self) { self = .list(v) }
+        else { self = .object(try c.decode([String: DocumentValue].self)) }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try c.encode(v)
+        case .int(let v):    try c.encode(v)
+        case .double(let v): try c.encode(v)
+        case .bool(let v):   try c.encode(v)
+        case .list(let v):   try c.encode(v)
+        case .object(let v): try c.encode(v)
+        }
+    }
+
+    /// The OTLP JSON `AnyValue`.
+    var otlp: [String: Any] {
+        switch self {
+        case .string(let v): return ["stringValue": v]
+        case .int(let v):    return ["intValue": String(v)]
+        case .double(let v): return ["doubleValue": v]
+        case .bool(let v):   return ["boolValue": v]
+        case .list(let v):   return ["arrayValue": ["values": v.map(\.otlp)]]
+        case .object(let v): return ["kvlistValue": ["values": v.map { ["key": $0.key, "value": $0.value.otlp] }]]
+        }
+    }
+}
+
 // MARK: - PII Redaction
 
 /// Redaction before anything is written to disk or sent.
@@ -81,6 +122,84 @@ enum Security {
             else { continue }
             out[String(key.prefix(128))] = String(text.prefix(key == "exception.stacktrace" ? 16_000 : 4_096))
         }
+    }
+
+    /// Most values a document log keeps, and how many levels of keys deep.
+    static let maxDocumentFields = 128
+    static let maxDocumentDepth = 4
+
+    /// ``bound(_:)`` for a document log: dictionaries stay nested to ``maxDocumentDepth`` levels and arrays of
+    /// scalars stay arrays (16 items), at most ``maxDocumentFields`` values, typed as given. Other values are dropped.
+    static func boundDocument(_ input: [String: Any]) -> [String: DocumentValue] {
+        var budget = maxDocumentFields
+        var inspected = 0
+        return boundTree(input, depth: 1, budget: &budget, inspected: &inspected)
+    }
+
+    private static func boundTree(_ input: [String: Any], depth: Int, budget: inout Int, inspected: inout Int) -> [String: DocumentValue] {
+        var out: [String: DocumentValue] = [:]
+        for (k, value) in input {
+            inspected += 1
+            if budget <= 0 || inspected > 4 * maxDocumentFields { break }
+            let key = String(k.prefix(128))
+            if let nested = value as? [String: Any] {
+                if depth < maxDocumentDepth {
+                    let tree = boundTree(nested, depth: depth + 1, budget: &budget, inspected: &inspected)
+                    if !tree.isEmpty { out[key] = .object(tree) }
+                }
+                continue
+            }
+            if let scalar = documentScalar(value, limit: 4_096) {
+                out[key] = scalar
+            } else if let list = value as? [Any] {
+                var items: [DocumentValue] = []
+                for item in list.prefix(16) {
+                    guard let scalar = documentScalar(item, limit: 1_024) else { items = []; break }
+                    items.append(scalar)
+                }
+                if items.isEmpty { continue }
+                out[key] = .list(items)
+            } else {
+                continue
+            }
+            budget -= 1
+        }
+        return out
+    }
+
+    private static func documentScalar(_ value: Any, limit: Int) -> DocumentValue? {
+        switch value {
+        case let v as String: return .string(String(v.prefix(limit)))
+        case let v as Character: return .string(String(v))
+        case let v as NSNumber:
+            if CFGetTypeID(v) == CFBooleanGetTypeID() { return .bool(v.boolValue) }
+            let type = String(cString: v.objCType)
+            if type == "d" || type == "f" { return v.doubleValue.isFinite ? .double(v.doubleValue) : nil }
+            return .int(v.int64Value)
+        default: return nil
+        }
+    }
+
+    /// ``redact(_:)`` for a bounded document log: the same key and text rules at every level.
+    static func redactDocument(_ input: [String: DocumentValue]) -> [String: DocumentValue] {
+        var out: [String: DocumentValue] = [:]
+        for (key, value) in input {
+            let k = key.lowercased()
+            if ["password", "authorization", "credential", "cookie", "secret"].contains(where: { k.contains($0) }) { continue }
+            switch value {
+            case .object(let tree): out[key] = .object(redactDocument(tree))
+            case _ where ["token", "api_key", "apikey", "card", "email", "phone"].contains(where: { k.contains($0) }):
+                out[key] = .string("[REDACTED]")
+            case .string(let text): out[key] = .string(redactText(text))
+            case .list(let items):
+                out[key] = .list(items.map { (item: DocumentValue) -> DocumentValue in
+                    if case .string(let text) = item { return .string(redactText(text)) }
+                    return item
+                })
+            default: out[key] = value
+            }
+        }
+        return out
     }
 
     /// Strings, numbers and booleans as text. NSNumber is checked for a real boolean so a JSON `1` stays `1`.
