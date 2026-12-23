@@ -142,4 +142,64 @@ final class PIIRedactionTests: XCTestCase {
         let big = Dictionary(uniqueKeysWithValues: (1...200).map { ("k\($0)", $0) })
         XCTAssertEqual(Security.bound(["big": big, "after": 1]).count, Security.maxAttributes)
     }
+
+    // MARK: - Document logs
+
+    func testDocumentsStayNestedAndTyped() throws {
+        let json = try JSONSerialization.jsonObject(with: Data(#"{"item_count":39,"ok":true,"ratio":2.5,"tags":["a","b"],"a":{"b":{"c":{"d":1}}}}"#.utf8))
+        let out = Security.boundDocument([
+            "log": ["level": "info"], "event.duration": 3_120_000_000,
+            "shop": json, "mixed": [["x": 1]],
+        ])
+        XCTAssertEqual(out["log"], .object(["level": .string("info")]))
+        XCTAssertEqual(out["event.duration"], .int(3_120_000_000))
+        guard case .object(let shop)? = out["shop"] else { return XCTFail("shop") }
+        XCTAssertEqual(shop["item_count"], .int(39))
+        XCTAssertEqual(shop["ok"], .bool(true))
+        XCTAssertEqual(shop["ratio"], .double(2.5))
+        XCTAssertEqual(shop["tags"], .list([.string("a"), .string("b")]))
+        XCTAssertNil(shop["a"])  // five levels: past the bound
+        XCTAssertNil(out["mixed"])
+    }
+
+    func testDocumentsAreCapped() {
+        let out = Security.boundDocument(["big": Dictionary(uniqueKeysWithValues: (1...200).map { ("k\($0)", $0) })])
+        guard case .object(let big)? = out["big"] else { return XCTFail("big") }
+        XCTAssertEqual(big.count, Security.maxDocumentFields)
+    }
+
+    func testDocumentsRedactAtEveryLevel() {
+        let out = Security.redactDocument(Security.boundDocument([
+            "user": ["password": "p", "auth_token": "t", "note": "mail jo@example.com"],
+            "tags": ["jo@example.com", 1],
+        ]))
+        XCTAssertEqual(out["user"], .object(["auth_token": .string("[REDACTED]"), "note": .string("mail [REDACTED]")]))
+        XCTAssertEqual(out["tags"], .list([.string("[REDACTED]"), .int(1)]))
+    }
+
+    func testDocumentFieldsAreFoundDottedOrNested() {
+        let doc: [String: DocumentValue] = ["log": .object(["level": .string("warn")]), "trace.id": .string("t")]
+        XCTAssertEqual(CeburuAnalyticsSDK.field(doc, "log.level"), .string("warn"))
+        XCTAssertEqual(CeburuAnalyticsSDK.field(doc, "trace.id"), .string("t"))
+        XCTAssertNil(CeburuAnalyticsSDK.field(doc, "span.id"))
+    }
+
+    func testQueuedDocumentsKeepTheirShapeAndOldEventsDecode() throws {
+        let document: [String: DocumentValue] = ["shop": .object(["item_count": .int(39), "tags": .list([.string("a")]), "ratio": .double(2.5)])]
+        let event = CeburuAnalyticsSDK.Event(eventId: "e", timestampUnixMs: 1, severity: .info, type: "log", message: "m",
+                                             sessionId: "s", attributes: [:], traceId: nil, spanId: nil, document: document)
+        let back = try JSONDecoder().decode(CeburuAnalyticsSDK.Event.self, from: JSONEncoder().encode(event))
+        XCTAssertEqual(back.document, document)
+        let old = #"{"eventId":"e","timestampUnixMs":1,"severity":2,"type":"log","message":"m","sessionId":"s","attributes":{}}"#
+        XCTAssertNil(try JSONDecoder().decode(CeburuAnalyticsSDK.Event.self, from: Data(old.utf8)).document)
+    }
+
+    func testDocumentsBecomeAnOTLPMapBody() throws {
+        let body = DocumentValue.object(["n": .int(39), "tags": .list([.bool(true)])]).otlp
+        let values = try XCTUnwrap((body["kvlistValue"] as? [String: Any])?["values"] as? [[String: Any]])
+        let n = try XCTUnwrap(values.first { $0["key"] as? String == "n" }?["value"] as? [String: Any])
+        XCTAssertEqual(n["intValue"] as? String, "39")
+        XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: body))
+    }
 }
+

@@ -445,7 +445,7 @@ actor AnalyticsBridge {
                 "observedTimeUnixNano": timeNs,
                 "severityNumber":       otlpSeverityNumber(event.severity),
                 "severityText":         otlpSeverityText(event.severity),
-                "body":                 ["stringValue": event.message],
+                "body":                 event.document.map { DocumentValue.object($0).otlp } ?? ["stringValue": event.message],
                 "attributes":           attrs
             ]
             if let t = event.traceId { record["traceId"] = t }
